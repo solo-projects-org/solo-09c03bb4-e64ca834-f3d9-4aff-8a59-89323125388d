@@ -1,0 +1,96 @@
+# 可直接执行的 API 请求示例（服务默认监听 http://127.0.0.1:8000）
+# 依赖：curl、jq（jq 仅用于格式化输出，可去掉）
+
+BASE=http://127.0.0.1:8000
+
+# ---------------------------------------------------------------------------
+# 0. 健康检查
+# ---------------------------------------------------------------------------
+curl -s "$BASE/health"; echo
+
+# ---------------------------------------------------------------------------
+# 1. 试算（dry-run）：执行完整核算但不写 SQLite
+#    背景：3 次查询、首屏 2 条、分馆档号 A/B，全批涉及 4 个档号
+# ---------------------------------------------------------------------------
+curl -s -X POST "$BASE/batches/dry-run" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "screen_size": 2,
+    "branch_doc_ids": ["A", "B"],
+    "queries": [
+      {"query_id": "q1", "candidates": [
+        {"doc_id": "A", "score": 9},
+        {"doc_id": "C", "score": 9},
+        {"doc_id": "B", "score": 5}]},
+      {"query_id": "q2", "candidates": [
+        {"doc_id": "B", "score": 7},
+        {"doc_id": "C", "score": 7},
+        {"doc_id": "D", "score": 7}]},
+      {"query_id": "q3", "candidates": [
+        {"doc_id": "D", "score": 10},
+        {"doc_id": "C", "score": 1}]}
+    ]
+  }' | jq .
+
+# ---------------------------------------------------------------------------
+# 2. 正式建批：同样的载荷，落库并返回 batch_id 与 min/max 两份可复算顺序
+# ---------------------------------------------------------------------------
+BATCH=$(curl -s -X POST "$BASE/batches" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "screen_size": 2,
+    "branch_doc_ids": ["A", "B"],
+    "queries": [
+      {"query_id": "q1", "candidates": [
+        {"doc_id": "A", "score": 9},
+        {"doc_id": "C", "score": 9},
+        {"doc_id": "B", "score": 5}]},
+      {"query_id": "q2", "candidates": [
+        {"doc_id": "B", "score": 7},
+        {"doc_id": "C", "score": 7},
+        {"doc_id": "D", "score": 7}]},
+      {"query_id": "q3", "candidates": [
+        {"doc_id": "D", "score": 10},
+        {"doc_id": "C", "score": 1}]}
+    ]
+  }' | tee /tmp/batch.json | jq -r .batch_id)
+echo "batch_id=$BATCH"
+jq . /tmp/batch.json
+
+# 读回批次（含生效证据、核算明细、证据历史、换报尝试记录）
+curl -s "$BASE/batches/$BATCH" | jq .
+
+# ---------------------------------------------------------------------------
+# 3. 换报成功：提交台账查到的完整入库顺序（必须是全部涉及档号的全排列）
+#    服务按该顺序做确定性复算，原子切换生效证据，返回 exact 命中次数
+# ---------------------------------------------------------------------------
+curl -s -X POST "$BASE/batches/$BATCH/replacement" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "intake_order": ["D", "C", "B", "A"],
+    "source": "2026年台账",
+    "note": "档案员整批换报"
+  }' | jq .
+
+# ---------------------------------------------------------------------------
+# 4. 换报冲突：缺号/多号/重号 -> HTTP 409，登记尝试后退回，
+#    响应中仍按当前生效证据出数
+# ---------------------------------------------------------------------------
+curl -s -i -X POST "$BASE/batches/$BATCH/replacement" \
+  -H "Content-Type: application/json" \
+  -d '{"intake_order": ["A", "B", "C", "Z"]}'
+
+# 再次读回：生效证据仍是换报成功的那一版，冲突只留在 replacement_attempts
+curl -s "$BASE/batches/$BATCH" | jq \
+  '.effective_evidence, .evidence_history, .replacement_attempts'
+
+# ---------------------------------------------------------------------------
+# 5. 校验失败示例（422）：分馆档号不在任何候选中
+# ---------------------------------------------------------------------------
+curl -s -i -X POST "$BASE/batches/dry-run" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "screen_size": 1,
+    "branch_doc_ids": ["X"],
+    "queries": [{"candidates": [{"doc_id": "A", "score": 1}]}]
+  }'
