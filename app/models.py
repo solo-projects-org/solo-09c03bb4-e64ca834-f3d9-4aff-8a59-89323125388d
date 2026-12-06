@@ -1,11 +1,12 @@
 """请求模型与语义校验。"""
 from __future__ import annotations
 
-from typing import Union
+from typing import Annotated, Union
 
-from pydantic import BaseModel, Field
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
 
 from .ranking import QuerySpec, RankingError
+from .restore import MAX_FRAGMENTS, MAX_START_CHOICES, MAX_VOLUME_LINES
 
 DocId = Union[str, int]
 
@@ -90,3 +91,114 @@ def validate_order(order_raw: list[DocId], all_docs: list[str]) -> list[str]:
             detail.append(f"出现台账外档号 {extra}")
         raise RankingError("换报入库顺序不是本批涉及档号的全排列：" + "；".join(detail))
     return order
+
+
+# --------------------------------------------------------------------------- #
+# 旧卷片段复原
+# --------------------------------------------------------------------------- #
+class RestoreFragmentIn(BaseModel):
+    """一个片段：已单独入库的片段批号 + 台账上的至多 8 个可能起行。"""
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    batch_id: str = Field(
+        min_length=1,
+        validation_alias=AliasChoices(
+            "batch_id", "fragment_batch_id", "fragment_id"
+        ),
+    )
+    possible_starts: list[Annotated[int, Field(ge=1)]] = Field(
+        min_length=1,
+        max_length=MAX_START_CHOICES,
+        validation_alias=AliasChoices(
+            "possible_starts",
+            "start_lines",
+            "possible_start_lines",
+            "candidate_starts",
+        ),
+    )
+
+    @field_validator("batch_id")
+    @classmethod
+    def _strip_batch_id(cls, v: str) -> str:
+        v = v.strip()
+        if not v:
+            raise ValueError("片段批号不能为空")
+        return v
+
+
+class RestoreIn(BaseModel):
+    """复原请求：卷号、整卷行数（<=50）、首屏条数、分馆档号、<=8 个片段。"""
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    volume_no: DocId = Field(
+        validation_alias=AliasChoices("volume_no", "volume_id", "volume")
+    )
+    total_lines: int = Field(
+        ge=1,
+        le=MAX_VOLUME_LINES,
+        validation_alias=AliasChoices(
+            "total_lines", "line_count", "total_line_count", "volume_lines"
+        ),
+    )
+    screen_size: int = Field(ge=1)
+    branch_doc_ids: list[DocId] = Field(min_length=1)
+    fragments: list[RestoreFragmentIn] = Field(
+        min_length=1, max_length=MAX_FRAGMENTS
+    )
+
+    @field_validator("volume_no")
+    @classmethod
+    def _volume_no_nonblank(cls, v):
+        text = str(v).strip()
+        if not text:
+            raise ValueError("卷号不能为空")
+        return text
+
+    @field_validator("branch_doc_ids")
+    @classmethod
+    def _branch_nonblank(cls, v: list[DocId]) -> list[DocId]:
+        for raw in v:
+            if not str(raw).strip():
+                raise ValueError("分馆档号不能为空")
+        return v
+
+    def normalized_material(self) -> dict:
+        """返回用于幂等指纹的规范化材料（集合语义，与列表次序无关）。"""
+        branch = sorted({str(x).strip() for x in self.branch_doc_ids})
+        frags = sorted(
+            (f.batch_id, sorted({int(s) for s in f.possible_starts}))
+            for f in self.fragments
+        )
+        return {
+            "volume_no": str(self.volume_no).strip(),
+            "total_lines": int(self.total_lines),
+            "screen_size": int(self.screen_size),
+            "branch_doc_ids": branch,
+            "fragments": [
+                {"batch_id": bid, "possible_starts": starts}
+                for bid, starts in frags
+            ],
+        }
+
+
+def build_restored_batch_in(payload: RestoreIn, log_keys: list[tuple[tuple[str, int], ...]]) -> BatchIn:
+    """把复原确定的整卷日志按行号编成查询（q1..qN），构造原建批入参。
+
+    内容相同的行各自成为一条查询（行号不同即查询号不同），不做去重。
+    """
+    queries = [
+        QueryIn(
+            query_id=f"q{line_no}",
+            candidates=[
+                CandidateIn(doc_id=doc, score=score) for doc, score in line
+            ],
+        )
+        for line_no, line in enumerate(log_keys, start=1)
+    ]
+    return BatchIn(
+        screen_size=payload.screen_size,
+        branch_doc_ids=list(payload.branch_doc_ids),
+        queries=queries,
+    )

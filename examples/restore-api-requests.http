@@ -1,0 +1,236 @@
+# 旧检索日志卷复原 API 请求示例（服务默认监听 http://127.0.0.1:8000）
+# 依赖：curl、jq（jq 仅用于提取批号/格式化，可去掉）
+#
+# 背景：一卷共 8 行的旧检索日志只找回 3 段备份，三段已分别通过
+#   POST /batches 单独入库，各自得到“片段批号”。台账给出每片的可能起行。
+# 复原端点：POST /volumes/restore（别名 POST /restore，行为完全相同）。
+# 完整可自动判定的演示脚本见 examples/restore-demo.sh。
+
+BASE=http://127.0.0.1:8000
+
+# ---------------------------------------------------------------------------
+# 0. 健康检查
+# ---------------------------------------------------------------------------
+curl -s "$BASE/health"; echo
+
+# ---------------------------------------------------------------------------
+# 1. 先把三段备份分别作为“片段批次”入库（沿用原建批接口）。
+#    片段内 query_id 随意（复原比较时忽略片内查询号）；候选顺序也随意
+#    （重叠行比较忽略候选排列）。
+# ---------------------------------------------------------------------------
+
+# 片段 F1 = 原卷第 1..3 行（3 行），真起行 1；台账候选起行 [1, 2]
+F1=$(curl -s -X POST "$BASE/batches" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "screen_size": 2,
+    "branch_doc_ids": ["A"],
+    "queries": [
+      {"query_id": "f1-q1", "candidates": [
+        {"doc_id": "A", "score": 9}, {"doc_id": "C", "score": 5}]},
+      {"query_id": "f1-q2", "candidates": [
+        {"doc_id": "A", "score": 8}, {"doc_id": "B", "score": 7},
+        {"doc_id": "C", "score": 3}]},
+      {"query_id": "f1-q3", "candidates": [
+        {"doc_id": "B", "score": 6}, {"doc_id": "C", "score": 6},
+        {"doc_id": "D", "score": 2}]}
+    ]
+  }' | jq -r .batch_id)
+echo "F1(片段批号)=$F1"
+
+# 片段 F2 = 原卷第 3..6 行（4 行），真起行 3；与 F1 在第 3 行重叠
+F2=$(curl -s -X POST "$BASE/batches" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "screen_size": 2,
+    "branch_doc_ids": ["B"],
+    "queries": [
+      {"query_id": "f2-q1", "candidates": [
+        {"doc_id": "C", "score": 6}, {"doc_id": "B", "score": 6},
+        {"doc_id": "D", "score": 2}]},
+      {"query_id": "f2-q2", "candidates": [
+        {"doc_id": "A", "score": 4}, {"doc_id": "D", "score": 10}]},
+      {"query_id": "f2-q3", "candidates": [
+        {"doc_id": "D", "score": 2}, {"doc_id": "C", "score": 2},
+        {"doc_id": "E", "score": 1}]},
+      {"query_id": "f2-q4", "candidates": [
+        {"doc_id": "A", "score": 1}, {"doc_id": "B", "score": 1}]}
+    ]
+  }' | jq -r .batch_id)
+echo "F2(片段批号)=$F2"
+
+# 片段 F3 = 原卷第 6..8 行（3 行），真起行 6；与 F2 在第 6 行重叠；
+# 候选起行 7 对 3 行片段在 8 行卷中越界（合法范围 1..6），会被自动剔除
+F3=$(curl -s -X POST "$BASE/batches" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "screen_size": 2,
+    "branch_doc_ids": ["B"],
+    "queries": [
+      {"query_id": "f3-q1", "candidates": [
+        {"doc_id": "A", "score": 1}, {"doc_id": "B", "score": 1}]},
+      {"query_id": "f3-q2", "candidates": [
+        {"doc_id": "D", "score": 8}, {"doc_id": "E", "score": 8},
+        {"doc_id": "F", "score": 3}]},
+      {"query_id": "f3-q3", "candidates": [
+        {"doc_id": "B", "score": 5}, {"doc_id": "C", "score": 5},
+        {"doc_id": "A", "score": 0}]}
+    ]
+  }' | jq -r .batch_id)
+echo "F3(片段批号)=$F3"
+
+# ---------------------------------------------------------------------------
+# 2. 复原成功：每片提交台账可能起行（每片至多 8 个，片段至多 8 片）。
+#    服务端枚举拼法、校验边界与重叠一致性、确认完整且日志唯一，然后按行号
+#    编 q1..q8，沿用原建批规则核算并把卷号与核算批次同一事务入库。
+#    首次返回 HTTP 201，响应里 batch_id 即核算批号，assembly.line_log 是
+#    复原出的整卷 8 行，assembly.placements 是选定的每片起行。
+# ---------------------------------------------------------------------------
+curl -s -X POST "$BASE/volumes/restore" \
+  -H "Content-Type: application/json" \
+  -d "{
+    \"volume_no\": \"VOL-2026-001\",
+    \"total_lines\": 8,
+    \"screen_size\": 2,
+    \"branch_doc_ids\": [\"A\", \"B\"],
+    \"fragments\": [
+      {\"batch_id\": \"$F1\", \"possible_starts\": [1, 2]},
+      {\"batch_id\": \"$F2\", \"possible_starts\": [2, 3, 4]},
+      {\"batch_id\": \"$F3\", \"possible_starts\": [5, 6, 7]}
+    ]
+  }" | tee /tmp/restore-ok.json | jq .
+
+# 提取核算批号，随后可用原批次接口读回完整核算
+RESTORED_BATCH=$(jq -r .batch_id /tmp/restore-ok.json)
+echo "RESTORED_BATCH=$RESTORED_BATCH"
+curl -s -X POST "$BASE/volumes/restore" \
+  -H "Content-Type: application/json" \
+  -d "{
+    \"volume_no\": \"VOL-2026-001\",
+    \"total_lines\": 8,
+    \"screen_size\": 2,
+    \"branch_doc_ids\": [\"A\", \"B\"],
+    \"fragments\": [
+      {\"batch_id\": \"$F1\", \"possible_starts\": [1, 2]},
+      {\"batch_id\": \"$F2\", \"possible_starts\": [2, 3, 4]},
+      {\"batch_id\": \"$F3\", \"possible_starts\": [5, 6, 7]}
+    ]
+  }" | jq '{idempotent_replay, volume_no, batch_id, query_count,
+           placements: .assembly.placements, min_hit: .min.hit_count,
+           max_hit: .max.hit_count}'
+
+# 卷号-批号链接读回
+curl -s "$BASE/volumes/VOL-2026-001" | jq .
+# 核算批次详情（与 POST /batches 的产物完全同构，可继续换报）
+curl -s "$BASE/batches/$RESTORED_BATCH" | jq '{batch_id, screen_size,
+  branch_doc_ids, query_count: (.queries // null), effective_evidence}'
+
+# ---------------------------------------------------------------------------
+# 3. 幂等：并发重送 / 服务重启后，同卷同材料返回同一批号（HTTP 200，
+#    idempotent_replay=true）。上面第 2 步的第二次请求即是重放演示。
+# ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# 4. 退回一：同卷改报材料（这里把首屏条数从 2 改成 3）-> HTTP 409
+#    code=volume_material_conflict，原样返回既有批号，不覆盖。
+# ---------------------------------------------------------------------------
+curl -s -i -X POST "$BASE/volumes/restore" \
+  -H "Content-Type: application/json" \
+  -d "{
+    \"volume_no\": \"VOL-2026-001\",
+    \"total_lines\": 8,
+    \"screen_size\": 3,
+    \"branch_doc_ids\": [\"A\", \"B\"],
+    \"fragments\": [
+      {\"batch_id\": \"$F1\", \"possible_starts\": [1, 2]},
+      {\"batch_id\": \"$F2\", \"possible_starts\": [2, 3, 4]},
+      {\"batch_id\": \"$F3\", \"possible_starts\": [5, 6, 7]}
+    ]
+  }"
+
+# ---------------------------------------------------------------------------
+# 5. 退回二：重叠行档号相同但分数不同 -> 无完整无冲突拼法 -> HTTP 409
+#    code=no_complete_assembly，diagnostics.overlap_conflicts 给出卷行、
+#    两片批号/起行与各自档号分数。
+# ---------------------------------------------------------------------------
+CF1=$(curl -s -X POST "$BASE/batches" -H "Content-Type: application/json" -d '{
+  "screen_size": 1, "branch_doc_ids": ["X"],
+  "queries": [
+    {"candidates": [{"doc_id": "X", "score": 1}]},
+    {"candidates": [{"doc_id": "Y", "score": 2}]}
+  ]}' | jq -r .batch_id)
+CF2=$(curl -s -X POST "$BASE/batches" -H "Content-Type: application/json" -d '{
+  "screen_size": 1, "branch_doc_ids": ["Y"],
+  "queries": [
+    {"candidates": [{"doc_id": "Y", "score": 9}]},
+    {"candidates": [{"doc_id": "Z", "score": 3}]}
+  ]}' | jq -r .batch_id)
+
+curl -s -X POST "$BASE/volumes/restore" \
+  -H "Content-Type: application/json" \
+  -d "{
+    \"volume_no\": \"VOL-CONFLICT-01\",
+    \"total_lines\": 3,
+    \"screen_size\": 1,
+    \"branch_doc_ids\": [\"Y\"],
+    \"fragments\": [
+      {\"batch_id\": \"$CF1\", \"possible_starts\": [1]},
+      {\"batch_id\": \"$CF2\", \"possible_starts\": [2]}
+    ]
+  }" | jq
+
+# ---------------------------------------------------------------------------
+# 6. 退回三：两种无冲突完整拼法得到不同日志 -> HTTP 409
+#    code=ambiguous_log，diagnostics.differing_lines 与 candidate_assemblies
+#    给出两种日志。结构：N=3；AM1=[A1, B2]，AM2=[B2, A1]，两片起行均可 1/2：
+#      (AM1@1, AM2@2) -> 日志 [A1, B2, A1]
+#      (AM1@2, AM2@1) -> 日志 [B2, A1, B2]
+# ---------------------------------------------------------------------------
+AM1=$(curl -s -X POST "$BASE/batches" -H "Content-Type: application/json" -d '{
+  "screen_size": 1, "branch_doc_ids": ["A"],
+  "queries": [
+    {"candidates": [{"doc_id": "A", "score": 1}]},
+    {"candidates": [{"doc_id": "B", "score": 2}]}
+  ]}' | jq -r .batch_id)
+AM2=$(curl -s -X POST "$BASE/batches" -H "Content-Type: application/json" -d '{
+  "screen_size": 1, "branch_doc_ids": ["B"],
+  "queries": [
+    {"candidates": [{"doc_id": "B", "score": 2}]},
+    {"candidates": [{"doc_id": "A", "score": 1}]}
+  ]}' | jq -r .batch_id)
+
+curl -s -X POST "$BASE/volumes/restore" \
+  -H "Content-Type: application/json" \
+  -d "{
+    \"volume_no\": \"VOL-AMBIG-01\",
+    \"total_lines\": 3,
+    \"screen_size\": 1,
+    \"branch_doc_ids\": [\"A\", \"B\"],
+    \"fragments\": [
+      {\"batch_id\": \"$AM1\", \"possible_starts\": [1, 2]},
+      {\"batch_id\": \"$AM2\", \"possible_starts\": [1, 2]}
+    ]
+  }" | jq '{code, reason, differing: .diagnostics.differing_lines,
+           assemblies: [.diagnostics.candidate_assemblies[] | .placements]}'
+
+# ---------------------------------------------------------------------------
+# 7. 校验类退回：超过上限 / 形状错误 -> HTTP 422
+#    （整卷行数 > 50、片段 > 8、每片起行 > 8、空片段、字段类型错误等）
+# ---------------------------------------------------------------------------
+curl -s -o /dev/null -w "total_lines=51 -> HTTP %{http_code}\n" \
+  -X POST "$BASE/volumes/restore" -H "Content-Type: application/json" \
+  -d '{"volume_no":"V-BAD","total_lines":51,"screen_size":1,
+       "branch_doc_ids":["A"],
+       "fragments":[{"batch_id":"x","possible_starts":[1]}]}'
+
+curl -s -o /dev/null -w "9 fragments -> HTTP %{http_code}\n" \
+  -X POST "$BASE/volumes/restore" -H "Content-Type: application/json" \
+  -d "{\"volume_no\":\"V-BAD2\",\"total_lines\":10,\"screen_size\":1,
+       \"branch_doc_ids\":[\"A\"],
+       \"fragments\":[$(for i in $(seq 1 9); do printf '{"batch_id":"f%s","possible_starts":[1]}' $i; [ $i -lt 9 ] && printf ','; done)]}"
+
+curl -s -o /dev/null -w "unknown fragment batch -> HTTP %{http_code}\n" \
+  -X POST "$BASE/volumes/restore" -H "Content-Type: application/json" \
+  -d '{"volume_no":"V-BAD3","total_lines":3,"screen_size":1,
+       "branch_doc_ids":["A"],
+       "fragments":[{"batch_id":"does-not-exist","possible_starts":[1]}]}'

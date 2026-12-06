@@ -1,5 +1,9 @@
 # 可直接执行的 API 请求示例（服务默认监听 http://127.0.0.1:8000）
 # 依赖：curl、jq（jq 仅用于格式化输出，可去掉）
+#
+# 旧检索日志卷“片段复原”的请求与退回示例见同目录
+#   restore-api-requests.http（逐段 curl）
+#   restore-demo.sh（带断言的端到端脚本）
 
 BASE=http://127.0.0.1:8000
 

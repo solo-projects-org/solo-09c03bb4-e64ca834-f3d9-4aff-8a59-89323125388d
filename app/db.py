@@ -64,6 +64,19 @@ CREATE TABLE IF NOT EXISTS replacement_attempts (
     note        TEXT,
     created_at  REAL NOT NULL
 );
+
+-- 复原卷：卷号与复原产生的核算批次 1:1 一同入库。
+-- material_hash 为复原材料（卷号/行数/首屏/分馆档号/片段批号与可能起行）
+-- 的规范化指纹，用于并发重送幂等与“同卷改报材料”退回。
+CREATE TABLE IF NOT EXISTS restored_volumes (
+    volume_no      TEXT PRIMARY KEY,
+    batch_id       TEXT NOT NULL UNIQUE REFERENCES batches(batch_id),
+    material_hash  TEXT NOT NULL,
+    material_json  TEXT NOT NULL,
+    assembly_json  TEXT,
+    total_lines    INTEGER NOT NULL,
+    created_at     REAL NOT NULL
+);
 """
 
 
@@ -99,41 +112,115 @@ def insert_batch(
     batch_id = uuid.uuid4().hex[:12]
     now = time.time()
     with conn:  # 事务：任何一步失败整体回滚
+        _insert_batch_contents(
+            conn, batch_id, now, screen_size, branch_docs, all_docs,
+            queries, min_result, max_result, per_query_min, per_query_max,
+        )
+    return batch_id
+
+
+def _insert_batch_contents(
+    conn: sqlite3.Connection,
+    batch_id: str,
+    now: float,
+    screen_size: int,
+    branch_docs: frozenset[str],
+    all_docs: list[str],
+    queries: list[QuerySpec],
+    min_result: dict,
+    max_result: dict,
+    per_query_min: dict[str, list[str]],
+    per_query_max: dict[str, list[str]],
+) -> None:
+    """在调用方事务内写入批次、查询、原始证据与 min/max 核算。"""
+    conn.execute(
+        "INSERT INTO batches VALUES (?, ?, ?, ?, ?)",
+        (
+            batch_id,
+            screen_size,
+            json.dumps(sorted(branch_docs), ensure_ascii=False),
+            json.dumps(all_docs, ensure_ascii=False),
+            now,
+        ),
+    )
+    for pos, q in enumerate(queries):
         conn.execute(
-            "INSERT INTO batches VALUES (?, ?, ?, ?, ?)",
+            "INSERT INTO queries (batch_id, query_id, position, candidates) "
+            "VALUES (?, ?, ?, ?)",
             (
                 batch_id,
-                screen_size,
-                json.dumps(sorted(branch_docs), ensure_ascii=False),
-                json.dumps(all_docs, ensure_ascii=False),
+                q.query_id,
+                pos,
+                json.dumps([list(c) for c in q.candidates], ensure_ascii=False),
+            ),
+        )
+    # 原始证据：未知全局顺序，intake_order 为 NULL，默认生效
+    conn.execute(
+        "INSERT INTO evidence (batch_id, version, kind, intake_order, source, "
+        "note, effective, created_at) VALUES (?, 1, 'original', NULL, NULL, "
+        "'原始检索证据：仅候选档号与整数分，同分顺序未知', 1, ?)",
+        (batch_id, now),
+    )
+    _insert_computation(
+        conn, batch_id, 1, "min", min_result, per_query_min, now
+    )
+    _insert_computation(
+        conn, batch_id, 1, "max", max_result, per_query_max, now
+    )
+
+
+def insert_restored_batch(
+    conn: sqlite3.Connection,
+    *,
+    volume_no: str,
+    material_hash: str,
+    material_json: str,
+    assembly_json: str,
+    total_lines: int,
+    screen_size: int,
+    branch_docs: frozenset[str],
+    all_docs: list[str],
+    queries: list[QuerySpec],
+    min_result: dict,
+    max_result: dict,
+    per_query_min: dict[str, list[str]],
+    per_query_max: dict[str, list[str]],
+) -> str:
+    """复原成功：卷号映射与核算批次在**同一个事务**内写入。
+
+    任一写入失败（含卷号主键冲突）整体回滚，调用方可安全重试；并发重送时
+    落败方会收到 ``sqlite3.IntegrityError``，由 API 层改为读回既有卷记录。
+    """
+    batch_id = uuid.uuid4().hex[:12]
+    now = time.time()
+    with conn:
+        _insert_batch_contents(
+            conn, batch_id, now, screen_size, branch_docs, all_docs,
+            queries, min_result, max_result, per_query_min, per_query_max,
+        )
+        conn.execute(
+            "INSERT INTO restored_volumes (volume_no, batch_id, material_hash, "
+            "material_json, assembly_json, total_lines, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                volume_no,
+                batch_id,
+                material_hash,
+                material_json,
+                assembly_json,
+                total_lines,
                 now,
             ),
         )
-        for pos, q in enumerate(queries):
-            conn.execute(
-                "INSERT INTO queries (batch_id, query_id, position, candidates) "
-                "VALUES (?, ?, ?, ?)",
-                (
-                    batch_id,
-                    q.query_id,
-                    pos,
-                    json.dumps([list(c) for c in q.candidates], ensure_ascii=False),
-                ),
-            )
-        # 原始证据：未知全局顺序，intake_order 为 NULL，默认生效
-        conn.execute(
-            "INSERT INTO evidence (batch_id, version, kind, intake_order, source, "
-            "note, effective, created_at) VALUES (?, 1, 'original', NULL, NULL, "
-            "'原始检索证据：仅候选档号与整数分，同分顺序未知', 1, ?)",
-            (batch_id, now),
-        )
-        _insert_computation(
-            conn, batch_id, 1, "min", min_result, per_query_min, now
-        )
-        _insert_computation(
-            conn, batch_id, 1, "max", max_result, per_query_max, now
-        )
     return batch_id
+
+
+def get_restored_volume(
+    conn: sqlite3.Connection, volume_no: str
+) -> sqlite3.Row | None:
+    return conn.execute(
+        "SELECT * FROM restored_volumes WHERE volume_no = ?", (volume_no,)
+    ).fetchone()
 
 
 def _insert_computation(conn, batch_id, evidence_v, bound, result, per_query, now):
